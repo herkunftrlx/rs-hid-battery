@@ -1,18 +1,18 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rs_hid_battery::{
-    BurnRate, Command, DeviceReading, LowAlarm, Source, csv_row, format_eta, format_utc_timestamp,
-    merge, normalize_name, parse_args, parse_level,
+    BurnRate, Command, DeviceReading, LowAlarm, Source, clean_hfp_name, csv_row, format_eta,
+    format_utc_timestamp, merge, normalize_name, parse_args, parse_level,
 };
+use windows::Devices::Bluetooth::BluetoothCacheMode;
 use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristicUuids, GattCommunicationStatus, GattDeviceService, GattServiceUuids,
 };
-use windows::Devices::Bluetooth::{BluetoothCacheMode, BluetoothDevice, BluetoothLEDevice};
-use windows::Devices::Enumeration::DeviceInformation;
+use windows::Devices::Enumeration::{DeviceInformation, DeviceInformationKind};
 use windows::Foundation::IPropertyValue;
 use windows::Storage::Streams::DataReader;
 use windows_collections::IIterable;
@@ -27,6 +27,9 @@ use windows::Win32::UI::WindowsAndMessaging::MB_ICONWARNING;
 use windows::core::{HSTRING, Interface};
 
 const PNP_BATTERY_PROP: &str = "{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2";
+const PNP_IS_CONNECTED_PROP: &str = "{83DA6326-97A6-4088-9453-A1923F573B29} 15";
+const PNP_CONTAINER_ID_PROP: &str = "System.Devices.ContainerId";
+const PNP_INSTANCE_ID_PROP: &str = "System.Devices.DeviceInstanceId";
 
 struct ComGuard {
     should_uninit: bool,
@@ -60,13 +63,14 @@ fn print_help() {
         "hid-battery - Bluetooth peripheral battery HUD\n\
          \n\
          USAGE:\n\
-           hid-battery list\n\
+           hid-battery list [--all]\n\
            hid-battery watch [--interval <secs>] [--low <pct>] [--log]\n\
            hid-battery help\n\
          \n\
          NOTE:\n\
-           Reads BLE GATT Battery Service (0x180F) and Bluetooth PnP battery\n\
-           properties. Proprietary 2.4 GHz dongles (HID++, Razer) are not supported."
+           Reads BLE GATT Battery Service (0x180F) and classic Bluetooth HFP/PnP\n\
+           battery devnodes. Use `list --all` to include disconnected cached entries.\n\
+           Proprietary 2.4 GHz dongles (HID++, Razer) are not supported."
     );
 }
 
@@ -183,6 +187,7 @@ fn query_gatt_batteries() -> Vec<DeviceReading> {
                 name,
                 source: Source::Gatt,
                 level,
+                connected: true,
             }),
             Err(e) => eprintln!("[warn] {fallback_name} (GATT): {e}"),
         }
@@ -203,83 +208,163 @@ fn property_value_to_level(val: &IPropertyValue) -> Option<u8> {
     None
 }
 
-fn query_pnp_selector(selector: &HSTRING, label: &str, out: &mut Vec<DeviceReading>) {
-    let prop_key = HSTRING::from(PNP_BATTERY_PROP);
-    let props: IIterable<HSTRING> = IIterable::from(vec![prop_key.clone()]);
-    let infos = match DeviceInformation::FindAllAsyncAqsFilterAndAdditionalProperties(selector, &props)
-        .and_then(|op| op.join())
+fn lookup_prop(
+    props_map: &windows_collections::IMapView<HSTRING, windows::core::IInspectable>,
+    key: &HSTRING,
+) -> Option<IPropertyValue> {
+    if !props_map.HasKey(key).unwrap_or(false) {
+        return None;
+    }
+    match props_map.Lookup(key) {
+        Ok(raw) => raw.cast::<IPropertyValue>().ok(),
+        // WinRT returns S_OK with a null IInspectable when an additional property has no value.
+        Err(e) if e.code().0 == 0 => None,
+        Err(_) => None,
+    }
+}
+
+fn is_bt_instance_id(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    upper.starts_with("BTHENUM\\") || upper.starts_with("BTHLE\\")
+}
+
+fn is_primary_bt_devnode(id: &str) -> bool {
+    let upper = id.to_ascii_uppercase();
+    upper.starts_with("BTHENUM\\DEV_") || upper.starts_with("BTHLE\\DEV_")
+}
+
+struct PnpBatteryCandidate {
+    name: String,
+    container_id: Option<u128>,
+    level: u8,
+    dev_connected: bool,
+}
+
+fn query_pnp_batteries(include_all: bool) -> Vec<DeviceReading> {
+    let battery_key = HSTRING::from(PNP_BATTERY_PROP);
+    let connected_key = HSTRING::from(PNP_IS_CONNECTED_PROP);
+    let container_key = HSTRING::from(PNP_CONTAINER_ID_PROP);
+    let instance_key = HSTRING::from(PNP_INSTANCE_ID_PROP);
+    let props: IIterable<HSTRING> = IIterable::from(vec![
+        battery_key.clone(),
+        connected_key.clone(),
+        container_key.clone(),
+        instance_key.clone(),
+    ]);
+    let empty_aqs = HSTRING::new();
+    let infos = match DeviceInformation::FindAllAsyncWithKindAqsFilterAndAdditionalProperties(
+        &empty_aqs,
+        &props,
+        DeviceInformationKind::Device,
+    )
+    .and_then(|op| op.join())
     {
         Ok(list) => list,
         Err(e) => {
-            eprintln!("[warn] PnP ({label}) enumeration failed: {e}");
-            return;
+            eprintln!("[warn] PnP device enumeration failed: {e}");
+            return Vec::new();
         }
     };
+
+    let mut connected_containers: HashSet<u128> = HashSet::new();
+    let mut primary_names: HashMap<u128, String> = HashMap::new();
+    let mut fallback_names: HashMap<u128, String> = HashMap::new();
+    let mut candidates: Vec<PnpBatteryCandidate> = Vec::new();
+
     let count = infos.Size().unwrap_or(0);
     for i in 0..count {
-        let info = match infos.GetAt(i) {
-            Ok(info) => info,
-            Err(e) => {
-                eprintln!("[warn] PnP ({label}) index {i}: {e}");
-                continue;
-            }
+        let Ok(info) = infos.GetAt(i) else {
+            continue;
         };
+        let Ok(props_map) = info.Properties() else {
+            continue;
+        };
+        let instance_id = lookup_prop(&props_map, &instance_key)
+            .and_then(|v| v.GetString().ok())
+            .map(|s| s.to_string_lossy())
+            .unwrap_or_default();
+        if !is_bt_instance_id(&instance_id) {
+            continue;
+        }
+
         let name = info
             .Name()
             .map(|s| s.to_string_lossy())
             .unwrap_or_else(|_| format!("Bluetooth Device {i}"));
-        let Ok(props_map) = info.Properties() else {
-            continue;
-        };
-        if !props_map.HasKey(&prop_key).unwrap_or(false) {
-            continue;
+        let container_id = lookup_prop(&props_map, &container_key)
+            .and_then(|v| v.GetGuid().ok())
+            .map(|g| g.to_u128());
+        let dev_connected = lookup_prop(&props_map, &connected_key)
+            .and_then(|v| v.GetBoolean().ok())
+            .unwrap_or(false);
+
+        if let Some(cid) = container_id {
+            if dev_connected {
+                connected_containers.insert(cid);
+            }
+            let cleaned = clean_hfp_name(&name);
+            if !cleaned.is_empty() {
+                if is_primary_bt_devnode(&instance_id) {
+                    primary_names.insert(cid, cleaned);
+                } else {
+                    fallback_names.entry(cid).or_insert(cleaned);
+                }
+            }
         }
-        let raw = match props_map.Lookup(&prop_key) {
-            Ok(v) => v,
-            Err(e) if e.code().0 == 0 => {
-                // WinRT returns S_OK with a null IInspectable when an additional property has no value.
-                continue;
-            }
-            Err(e) => {
-                eprintln!("[warn] {name} (PnP): property lookup failed: {e}");
-                continue;
-            }
-        };
-        let Ok(pval) = raw.cast::<IPropertyValue>() else {
-            continue;
-        };
-        if let Some(level) = property_value_to_level(&pval) {
-            out.push(DeviceReading {
+
+        if let Some(pval) = lookup_prop(&props_map, &battery_key)
+            && let Some(level) = property_value_to_level(&pval)
+        {
+            candidates.push(PnpBatteryCandidate {
                 name,
-                source: Source::Pnp,
+                container_id,
                 level,
+                dev_connected,
             });
         }
     }
-}
 
-fn query_pnp_batteries() -> Vec<DeviceReading> {
     let mut out = Vec::new();
-    match BluetoothDevice::GetDeviceSelectorFromPairingState(true) {
-        Ok(sel) => query_pnp_selector(&sel, "classic BT", &mut out),
-        Err(e) => eprintln!("[warn] classic BT selector failed: {e}"),
-    }
-    match BluetoothLEDevice::GetDeviceSelectorFromPairingState(true) {
-        Ok(sel) => query_pnp_selector(&sel, "BLE", &mut out),
-        Err(e) => eprintln!("[warn] BLE selector failed: {e}"),
+    for cand in candidates {
+        let is_connected = cand.dev_connected
+            || cand
+                .container_id
+                .is_some_and(|cid| connected_containers.contains(&cid));
+        if !include_all && !is_connected {
+            continue;
+        }
+        let resolved_name = cand
+            .container_id
+            .and_then(|cid| {
+                primary_names
+                    .get(&cid)
+                    .or_else(|| fallback_names.get(&cid))
+                    .cloned()
+            })
+            .unwrap_or_else(|| clean_hfp_name(&cand.name));
+        out.push(DeviceReading {
+            name: resolved_name,
+            source: Source::Pnp,
+            level: cand.level,
+            connected: is_connected,
+        });
     }
     out
 }
 
-fn collect_readings() -> Vec<DeviceReading> {
+fn collect_readings(include_all: bool) -> Vec<DeviceReading> {
     let gatt = query_gatt_batteries();
-    let pnp = query_pnp_batteries();
+    let pnp = query_pnp_batteries(include_all);
     merge(&gatt, &pnp)
 }
 
-fn print_list(readings: &[DeviceReading]) {
+fn print_list(readings: &[DeviceReading], include_all: bool) {
     if readings.is_empty() {
-        println!("no battery-reporting Bluetooth devices found");
+        if include_all {
+            println!("no battery-reporting Bluetooth devices found");
+        } else {
+            println!("no connected battery-reporting Bluetooth devices found (try `hid-battery list --all`)");
+        }
         return;
     }
     let name_w = readings
@@ -288,10 +373,25 @@ fn print_list(readings: &[DeviceReading]) {
         .max()
         .unwrap_or(6)
         .max(6);
-    println!("{:<name_w$}  {:<6}  {:>5}", "DEVICE", "SOURCE", "LEVEL");
-    println!("{}  ------  -----", "-".repeat(name_w));
-    for r in readings {
-        println!("{:<name_w$}  {:<6}  {:>4}%", r.name, r.source.as_str(), r.level);
+    if include_all {
+        println!("{:<name_w$}  {:<6}  {:>5}  {:<9}", "DEVICE", "SOURCE", "LEVEL", "STATE");
+        println!("{}  ------  -----  ---------", "-".repeat(name_w));
+        for r in readings {
+            let state = if r.connected { "connected" } else { "cached" };
+            println!(
+                "{:<name_w$}  {:<6}  {:>4}%  {:<9}",
+                r.name,
+                r.source.as_str(),
+                r.level,
+                state
+            );
+        }
+    } else {
+        println!("{:<name_w$}  {:<6}  {:>5}", "DEVICE", "SOURCE", "LEVEL");
+        println!("{}  ------  -----", "-".repeat(name_w));
+        for r in readings {
+            println!("{:<name_w$}  {:<6}  {:>4}%", r.name, r.source.as_str(), r.level);
+        }
     }
 }
 
@@ -353,7 +453,7 @@ fn run_watch(interval_secs: u64, low: u8, log: bool) -> ! {
 
     loop {
         let elapsed = start.elapsed().as_secs_f64();
-        let readings = collect_readings();
+        let readings = collect_readings(false);
 
         if vt_enabled {
             print!("\x1b[2J\x1b[H");
@@ -429,10 +529,10 @@ fn run() -> Result<(), String> {
             print_help();
             Ok(())
         }
-        Command::List => {
+        Command::List { include_all } => {
             let _com = ComGuard::init_mta()?;
-            let readings = collect_readings();
-            print_list(&readings);
+            let readings = collect_readings(include_all);
+            print_list(&readings, include_all);
             Ok(())
         }
         Command::Watch {

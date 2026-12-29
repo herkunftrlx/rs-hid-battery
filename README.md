@@ -17,7 +17,8 @@ Kurulum gerektirmez, kayıt defterine yazmaz, arka plan servisi bırakmaz ve yal
 
 - **Çift Kaynaklı Bluetooth Pil Okuma:**
   - **BLE GATT Pil Servisi (`0x180F` / `0x2A19`):** `GattDeviceService::FromIdAsync` → `GetCharacteristicsForUuidAsync` → `ReadValueWithCacheModeAsync(Uncached)`.
-  - **Klasik Bluetooth PnP Pil Özelliği:** `"{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"` özelliği üzerinden klasik BT kulaklıklar ve diğer cihazlar okunur.
+  - **Klasik Bluetooth HFP/PnP Pil Özelliği:** `DeviceInformationKind::Device` (`BTHENUM\` / `BTHLE\`) altındaki `BthHFEnum` düğümlerinden `"{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2"` pil yüzdesi okunur ve `ContainerId` üzerinden canlı bağlantı durumuyla (`{83DA6326-97A6-4088-9453-A1923F573B29} 15`) eşleştirilir.
+  - Varsayılan `list` ve `watch` yalnızca **bağlı** cihazları gösterir; `list --all` bağlantı kesilmiş cihazların Windows önbelleğindeki son pil değerlerini de `cached` etiketiyle listeler.
   - Aynı normalize ada sahip cihazlar birleştirilir ve çakışmada **GATT** değeri tercih edilir. Tekil cihaz hataları uyarı olarak yazdırılır, tarama yarıda kesilmez.
 - **Kalan Süre (ETA) ve Şarj Tespiti:**
   - `watch` modunda en az `600 sn` aralığa yayılan `≥ 3` örnek toplandığında en küçük kareler eğimiyle kalan süre (`13h 00m` gibi) hesaplanır; pozitif eğim `charging` olarak gösterilir.
@@ -32,7 +33,7 @@ Kurulum gerektirmez, kayıt defterine yazmaz, arka plan servisi bırakmaz ve yal
 
 | Komut | Açıklama |
 | :--- | :--- |
-| `hid-battery list` | Eşleştirilmiş ve pil bildiren Bluetooth cihazlarını tablo halinde listeler |
+| `hid-battery list [--all]` | Bağlı Bluetooth cihazlarının pilini listeler (`--all` önbellekteki eşleşmiş cihazları da gösterir) |
 | `hid-battery watch [--interval <sn>] [--low <%>] [--log]` | Tabloyu belirtilen aralıkla yeniler (varsayılan: `60 sn`, `--low 20`), ETA gösterir ve düşük pil uyarısı verir |
 | `hid-battery help` | Kullanım özetini gösterir |
 
@@ -43,7 +44,7 @@ Kurulum gerektirmez, kayıt defterine yazmaz, arka plan servisi bırakmaz ve yal
 ```text
 CLI (src/main.rs) — parse_args (src/lib.rs)
   ├── BLE GATT (0x180F / 0x2A19) ── DeviceInformation + GattDeviceService (Uncached)
-  └── Bluetooth PnP ({104EA319-...} 2) ── FindAllAsyncAqsFilterAndAdditionalProperties
+  └── Bluetooth HFP/PnP ({104EA319-...} 2) ── DeviceInformationKind::Device + ContainerId bağlantı filtresi
                          │
               merge (GATT öncelikli)
                          │

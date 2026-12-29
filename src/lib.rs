@@ -20,6 +20,27 @@ pub struct DeviceReading {
     pub name: String,
     pub source: Source,
     pub level: u8,
+    pub connected: bool,
+}
+
+/// Strips trailing classic Bluetooth HFP/AVRCP service suffixes for readable device names.
+pub fn clean_hfp_name(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [
+        " hands-free ag",
+        " hands-free hf",
+        " hands-free",
+        " avrcp transport",
+    ] {
+        if let Some(stem) = lower.strip_suffix(suffix) {
+            let cut = trimmed[..stem.len()].trim();
+            if !cut.is_empty() {
+                return cut.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
 }
 
 /// Parses the first byte of a Bluetooth Battery Level characteristic (`0..=100`).
@@ -28,12 +49,24 @@ pub fn parse_level(bytes: &[u8]) -> Option<u8> {
     if val <= 100 { Some(val) } else { None }
 }
 
-/// Merges GATT and PnP readings by normalized name (trimmed, lowercased), preferring GATT.
+/// Merges GATT and PnP readings by normalized name (trimmed, lowercased),
+/// preferring connected readings and GATT over PnP.
 pub fn merge(gatt: &[DeviceReading], pnp: &[DeviceReading]) -> Vec<DeviceReading> {
     let mut map: BTreeMap<String, DeviceReading> = BTreeMap::new();
     for item in pnp {
         let key = normalize_name(&item.name);
-        map.entry(key).or_insert_with(|| item.clone());
+        match map.get(&key) {
+            Some(existing) if existing.connected && !item.connected => {}
+            _ => {
+                map.entry(key)
+                    .and_modify(|e| {
+                        if !e.connected && item.connected {
+                            *e = item.clone();
+                        }
+                    })
+                    .or_insert_with(|| item.clone());
+            }
+        }
     }
     for item in gatt {
         let key = normalize_name(&item.name);
@@ -176,7 +209,9 @@ impl LowAlarm {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    List,
+    List {
+        include_all: bool,
+    },
     Watch {
         interval_secs: u64,
         low: u8,
@@ -192,10 +227,15 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
     match first.as_str() {
         "help" | "--help" | "-h" => Ok(Command::Help),
         "list" => {
-            if args.len() > 1 {
-                return Err(format!("unexpected argument for `list`: {}", args[1]));
+            let mut include_all = false;
+            for arg in &args[1..] {
+                if arg == "--all" {
+                    include_all = true;
+                } else {
+                    return Err(format!("unexpected argument for `list`: {arg}"));
+                }
             }
-            Ok(Command::List)
+            Ok(Command::List { include_all })
         }
         "watch" => {
             let mut interval_secs: u64 = 60;
@@ -366,17 +406,20 @@ mod tests {
             name: "MX Master 3S".into(),
             source: Source::Gatt,
             level: 85,
+            connected: true,
         }];
         let pnp = vec![
             DeviceReading {
                 name: "  mx master 3s ".into(),
                 source: Source::Pnp,
                 level: 80,
+                connected: true,
             },
             DeviceReading {
                 name: "WH-1000XM5".into(),
                 source: Source::Pnp,
                 level: 60,
+                connected: true,
             },
         ];
         let merged = merge(&gatt, &pnp);
@@ -387,11 +430,13 @@ mod tests {
                     name: "MX Master 3S".into(),
                     source: Source::Gatt,
                     level: 85,
+                    connected: true,
                 },
                 DeviceReading {
                     name: "WH-1000XM5".into(),
                     source: Source::Pnp,
                     level: 60,
+                    connected: true,
                 },
             ]
         );
@@ -399,7 +444,10 @@ mod tests {
 
     #[test]
     fn parse_args_supports_list_and_watch_flags() {
-        assert_eq!(parse_args(&["list".into()]), Ok(Command::List));
+        assert_eq!(
+            parse_args(&["list".into()]),
+            Ok(Command::List { include_all: false })
+        );
         assert_eq!(
             parse_args(&[
                 "watch".into(),
@@ -434,11 +482,46 @@ mod tests {
             name: "Buds, \"Pro\"".into(),
             source: Source::Gatt,
             level: 72,
+            connected: true,
         };
         assert_eq!(
             csv_row("2026-12-29T19:30:00Z", &reading),
             "2026-12-29T19:30:00Z,\"Buds, \"\"Pro\"\"\",GATT,72"
         );
+    }
+
+    #[test]
+    fn clean_hfp_name_strips_hfp_suffixes() {
+        assert_eq!(
+            clean_hfp_name("QCY ArcBuds Lite Hands-Free AG"),
+            "QCY ArcBuds Lite"
+        );
+        assert_eq!(
+            clean_hfp_name("My Phone Hands-Free HF"),
+            "My Phone"
+        );
+        assert_eq!(
+            clean_hfp_name("  Soundcore Q10i Hands-Free  "),
+            "Soundcore Q10i"
+        );
+        assert_eq!(
+            clean_hfp_name("G435 Avrcp Transport"),
+            "G435"
+        );
+        assert_eq!(clean_hfp_name("Hands-Free AG"), "Hands-Free AG");
+    }
+
+    #[test]
+    fn parse_args_supports_list_all() {
+        assert_eq!(
+            parse_args(&["list".into()]),
+            Ok(Command::List { include_all: false })
+        );
+        assert_eq!(
+            parse_args(&["list".into(), "--all".into()]),
+            Ok(Command::List { include_all: true })
+        );
+        assert!(parse_args(&["list".into(), "--bad".into()]).is_err());
     }
 
     #[test]

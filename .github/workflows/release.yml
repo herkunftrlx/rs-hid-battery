@@ -82,8 +82,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
-          name: "hid-battery ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }} — Taşınabilir Bluetooth Çevre Birimi Pil HUD Aracı (Windows x64)"
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.1' }}
+          name: "hid-battery ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.1' }} — Taşınabilir Bluetooth Çevre Birimi Pil HUD Aracı (Windows x64)"
           body: |
             ### hid-battery (Taşınabilir Windows x64)
             - **Çift Kaynaklı Pil Okuma:** BLE GATT Pil Servisi (`0x180F` / `0x2A19`) ve klasik Bluetooth PnP pil özelliği (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`) birleştirilerek gösterilir.
