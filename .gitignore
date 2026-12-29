@@ -1,0 +1,6 @@
+/target
+/hid-battery.exe
+/hid-battery-log.csv
+/.cargo/config.toml
+/rust-toolchain.toml
+*.tmp

@@ -1,0 +1,110 @@
+name: Windows Taşınabilir İkiliyi Derle ve Yayınla
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-windows:
+    name: Windows x64 Test, Clippy ve Taşınabilir EXE Derleme
+    runs-on: windows-latest
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Rust Stable araç zincirini ve Clippy bileşenini kur
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Birim test paketini çalıştır
+        run: cargo test --locked
+
+      - name: Clippy statik analizini çalıştır
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Optimize edilmiş Release ikilisini derle
+        run: cargo build --release --locked
+
+      - name: Taşınabilir arşivi paketle
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/hid-battery.exe dist/hid-battery.exe
+          Copy-Item README.md dist/README.md
+          Copy-Item LICENSE dist/LICENSE
+          Compress-Archive -Path dist/* -DestinationPath hid-battery-windows-x64.zip -Force
+
+      - name: SHA-256 özetlerini hesapla
+        id: checksums
+        shell: pwsh
+        run: |
+          $exeHash = (Get-FileHash "target/release/hid-battery.exe" -Algorithm SHA256).Hash.ToUpperInvariant()
+          $zipHash = (Get-FileHash "hid-battery-windows-x64.zip" -Algorithm SHA256).Hash.ToUpperInvariant()
+          $content = "$exeHash  hid-battery.exe`n$zipHash  hid-battery-windows-x64.zip`n"
+          [System.IO.File]::WriteAllText((Join-Path $PWD "SHA256SUMS.txt"), $content, [System.Text.UTF8Encoding]::new($false))
+          "exe_sha256=$exeHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "zip_sha256=$zipHash" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "hid-battery.exe SHA-256: $exeHash"
+          Write-Host "hid-battery-windows-x64.zip SHA-256: $zipHash"
+
+      - name: Derleme Kanıtı (Build Provenance) oluştur
+        if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: |
+            target/release/hid-battery.exe
+            hid-battery-windows-x64.zip
+
+      - name: Derleme çıktılarını yükle
+        uses: actions/upload-artifact@v4
+        with:
+          name: hid-battery-windows-x64
+          path: |
+            target/release/hid-battery.exe
+            hid-battery-windows-x64.zip
+            SHA256SUMS.txt
+
+      - name: GitHub Sürümü (Release) oluştur veya güncelle
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }}
+          name: "hid-battery ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v0.1.0' }} — Taşınabilir Bluetooth Çevre Birimi Pil HUD Aracı (Windows x64)"
+          body: |
+            ### hid-battery (Taşınabilir Windows x64)
+            - **Çift Kaynaklı Pil Okuma:** BLE GATT Pil Servisi (`0x180F` / `0x2A19`) ve klasik Bluetooth PnP pil özelliği (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`) birleştirilerek gösterilir.
+            - **Tek Bağımlılık (`windows 0.62.2`):** En küçük kareler eğimiyle kalan süre (ETA) tahmini, histerezisli düşük pil uyarısı (`MessageBeep`) ve isteğe bağlı CSV kaydı (`hid-battery-log.csv`).
+            - **Kapsam Notu:** Tescilli 2.4 GHz dongle protokolleri (Logitech HID++, Razer vb.) henüz desteklenmemektedir.
+
+            ### SHA-256 Doğrulama
+            GitHub Actions (`windows-latest`) üzerinde `cargo test --locked` ve `cargo clippy --all-targets --locked -- -D warnings` adımlarından geçerek kaynak koddan derlenmiş ve Build Provenance Attestation ile imzalanmıştır.
+
+            | Dosya | SHA-256 |
+            |---|---|
+            | `hid-battery.exe` | `${{ steps.checksums.outputs.exe_sha256 }}` |
+            | `hid-battery-windows-x64.zip` | `${{ steps.checksums.outputs.zip_sha256 }}` |
+
+            ```powershell
+            Get-FileHash .\hid-battery.exe -Algorithm SHA256
+            gh attestation verify .\hid-battery.exe --repo ${{ github.repository }}
+            ```
+          files: |
+            target/release/hid-battery.exe
+            hid-battery-windows-x64.zip
+            SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
